@@ -5,6 +5,10 @@ import { createClient } from '@/lib/supabase/client'
 import { isCategoryCompatibleWithTransactionType } from '@/domain/accounting/category-compatibility'
 import type { Category } from '@/types/database'
 
+function compareCategoryNames(a: Category, b: Category) {
+  return a.name.localeCompare(b.name, 'it', { sensitivity: 'base', numeric: true })
+}
+
 export interface CategoryTreeNode {
   category: Category
   children: Category[]
@@ -22,9 +26,10 @@ export function buildCategoryTree(categories: Category[], type?: 'income' | 'exp
 
   return categories
     .filter((category) => !category.parent_id && matchesType(category))
+    .sort(compareCategoryNames)
     .map((category) => ({
       category,
-      children: categories.filter((child) => child.parent_id === category.id && matchesType(child)),
+      children: categories.filter((child) => child.parent_id === category.id && matchesType(child)).sort(compareCategoryNames),
     }))
 }
 
@@ -52,7 +57,7 @@ export function useCategories() {
       .eq('user_id', user.id)
       .order('sort_order', { ascending: true })
 
-    if (!error && data) setCategories(data)
+    if (!error && data) setCategories([...data].sort(compareCategoryNames))
     setLoading(false)
   }, [supabase])
 
