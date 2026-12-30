@@ -280,7 +280,11 @@ function CategorySelect({ value, type, expenseCats, incomeCats, onChange }: {
   incomeCats: Category[]
   onChange: (id: string) => void
 }) {
-  const cats = type === 'expense' ? expenseCats : incomeCats
+  const cats = useMemo(
+    () => [...(type === 'expense' ? expenseCats : incomeCats)]
+      .sort((a, b) => a.name.localeCompare(b.name, 'it', { sensitivity: 'base', numeric: true })),
+    [type, expenseCats, incomeCats],
+  )
   const parents = cats.filter((c) => !c.parent_id)
   return (
     <Sel value={value} onChange={onChange} className="w-36">
