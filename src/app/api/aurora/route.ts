@@ -1,4 +1,6 @@
 import { NextResponse } from 'next/server'
+import { createHash } from 'node:crypto'
+import { localDate } from '@/lib/timeline/reminders'
 import { z } from 'zod'
 import { canAccessPrivateFinance } from '@/lib/access/private-finance-access'
 import { createClient } from '@/lib/supabase/server'
@@ -23,6 +25,12 @@ const accountType = z.enum(['checking', 'savings', 'cash', 'credit', 'investment
 
 const actionSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('linkAccount'), accountId: uuid }).strict(),
+  z.object({
+    action: z.literal('configureInpsRecurring'),
+    transactionId: uuid,
+    amount: money,
+    enabled: z.boolean(),
+  }).strict(),
   z.object({
     action: z.literal('setAccountScope'),
     accountId: uuid,
@@ -326,6 +334,13 @@ export async function GET() {
       .limit(1000)
     : { data: [], error: null }
 
+  const recurringRes = auroraIds.length > 0
+    ? await supabase.from('recurring_rules').select('id,account_id,amount,is_active,auto_create,next_due_date,start_date')
+      .eq('user_id', user.id).in('account_id', auroraIds).eq('type', 'income')
+      .eq('frequency', 'monthly').ilike('description', 'INPS')
+    : { data: [], error: null }
+  if (recurringRes.error) return json({ error: 'Ricorrenze Aurora non disponibili.' }, 500)
+
   const adiEntriesRes = schemaReady
     ? await supabase.from('adi_entries').select('entry_type,amount').eq('user_id', user.id)
     : { data: [], error: null }
@@ -360,6 +375,7 @@ export async function GET() {
       accountScopes: accounts.map((account) => ({ accountId: account.id, scopes: [...getAccountEffectiveScopes(effectiveLinks, account.id)] })),
       links: effectiveLinks,
       transactions,
+      inpsRules: recurringRes.data ?? [],
       summary: auroraPatrimony,
       monitoredTotal: {
         personal: personalPatrimony,
@@ -389,6 +405,57 @@ export async function POST(request: Request) {
 
   try {
     const body = parsed.data
+    if (body.action === 'configureInpsRecurring') {
+      const { data: source, error: sourceError } = await supabase.from('transactions')
+        .select('account_id,category_id,description,type,date')
+        .eq('user_id', user.id).eq('id', body.transactionId).maybeSingle()
+      if (sourceError || !source || source.type !== 'income' || source.description?.trim().toUpperCase() !== 'INPS') {
+        return json({ error: 'Seleziona un movimento INPS di Aurora.' }, 400)
+      }
+      const account = await assertAuroraAccount(supabase, user.id, source.account_id)
+      if (!account.is_active || account.currency !== 'EUR') return json({ error: 'Il conto Aurora deve essere attivo e in euro.' }, 400)
+
+      const { data: existing, error: ruleError } = await supabase.from('recurring_rules')
+        .select('id,next_due_date,start_date,is_active,auto_create').eq('user_id', user.id)
+        .eq('account_id', source.account_id).eq('type', 'income')
+        .eq('frequency', 'monthly').ilike('description', 'INPS').limit(2)
+      if (ruleError || (existing?.length ?? 0) > 1) return json({ error: 'Verifica le ricorrenze INPS esistenti.' }, 409)
+      if (!body.enabled && !existing?.length) return json({ success: true })
+      const now = localDate(new Date())
+      const firstOfMonth = now.slice(0, 7) + '-01'
+      const rule = existing?.[0]
+      if (rule && !body.enabled) {
+        const { error } = await supabase.from('recurring_rules').update({ is_active: false }).eq('id', rule.id).eq('user_id', user.id)
+        if (error) return json({ error: 'Pausa non riuscita.' }, 500)
+        return json({ success: true })
+      }
+      // A stable identifier makes repeated activation requests converge on one rule.
+      const hash = createHash('sha256').update('aurora-inps:' + user.id + ':' + source.account_id).digest('hex')
+      const id = [hash.slice(0,8), hash.slice(8,12), '4' + hash.slice(13,16), '8' + hash.slice(17,20), hash.slice(20,32)].join('-')
+      const nextDue = rule?.is_active && rule.auto_create && rule.next_due_date.endsWith('-01') ? rule.next_due_date : firstOfMonth
+      const values = {
+        user_id: user.id,
+        account_id: source.account_id,
+        category_id: source.category_id,
+        type: 'income',
+        description: 'INPS',
+        amount: body.amount,
+        frequency: 'monthly',
+        start_date: rule?.start_date ?? firstOfMonth,
+        end_date: null,
+        auto_create: true,
+        is_active: true,
+      }
+      const { error } = rule
+        ? await supabase.from('recurring_rules').update({
+            ...values,
+            ...(rule.is_active && rule.auto_create && rule.next_due_date.endsWith('-01') ? {} : { next_due_date: nextDue }),
+          }).eq('id', rule.id).eq('user_id', user.id)
+        : await supabase.from('recurring_rules').upsert({ ...values, id, next_due_date: nextDue }, { onConflict: 'id' })
+      if (error) return json({ error: 'Salvataggio ricorrenza INPS non riuscito.' }, 500)
+      return json({ success: true })
+    }
+
     if (body.action === 'linkAccount') {
       return json({ data: await linkAuroraAccount(supabase, user.id, body.accountId) }, 201)
     }
