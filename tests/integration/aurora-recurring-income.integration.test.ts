@@ -17,7 +17,7 @@ describeIntegration('Automatic Aurora income', () => {
     const check = (res: { error: unknown }) => expect(res.error).toBeNull()
 
     try {
-      check(await db.from('accounts').insert({ id: accountId, user_id: userId, name: 'Recurring test', balance: 123, currency: 'EUR' }))
+      check(await db.from('accounts').insert({ id: accountId, user_id: userId, name: 'Recurring test', type: 'savings', balance: 123, currency: 'EUR' }))
       check(await db.from('dependent_beneficiaries').insert({ id: beneficiaryId, user_id: userId, name: 'Recurring test ' + beneficiaryId }))
       check(await db.from('account_purpose_links').insert({ user_id: userId, account_id: accountId, beneficiary_id: beneficiaryId, purpose: 'DEPENDENT_AURORA' }))
       check(await db.from('transactions').insert({ user_id: userId, account_id: accountId, type: 'income', amount: 123, description: 'INPS', date: '2027-01-03' }))
