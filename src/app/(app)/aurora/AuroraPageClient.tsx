@@ -31,6 +31,7 @@ type Payload = {
   auroraAccounts: Account[]
   accountScopes: Array<{ accountId: string; scopes: string[] }>
   transactions: Tx[]
+  inpsRules: Array<{ id: string; account_id: string; amount: number; is_active: boolean; auto_create: boolean; next_due_date: string }>
   summary: Summary
   schemaReady: boolean
   schemaMessage: string | null
@@ -55,6 +56,7 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
 export function AuroraSavingsPageClient() {
   const [data, setData] = useState<Payload | null>(null)
   const [selectedAccountId, setSelectedAccountId] = useState('')
+  const [inpsAmount, setInpsAmount] = useState('')
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -71,6 +73,9 @@ export function AuroraSavingsPageClient() {
       const body = await response.json()
       if (!response.ok) throw new Error(body.error ?? 'Risparmi di Aurora non disponibili.')
       setData(body.data)
+      const inps = (body.data.transactions as Tx[]).find((tx) => tx.type === 'income' && tx.description?.trim().toUpperCase() === 'INPS' && body.data.auroraAccounts.some((account: Account) => account.id === tx.account_id && account.is_active))
+      const configured = body.data.inpsRules?.find((rule: Payload['inpsRules'][number]) => rule.account_id === inps?.account_id)
+      setInpsAmount(String(configured?.amount ?? inps?.amount ?? ''))
       const firstAuroraAccount = body.data.auroraAccounts?.[0]?.id ?? ''
       setSelectedAccountId(firstAuroraAccount || body.data.suggestedAccount?.id || '')
       setMovement((current) => ({ ...current, accountId: current.accountId || firstAuroraAccount }))
@@ -141,6 +146,9 @@ export function AuroraSavingsPageClient() {
   const maxMonthly = useMemo(() => Math.max(...(data?.summary.monthlyTrend.map((row) => Math.max(row.income + row.transfersIn, row.expenses + row.transfersOut)) ?? [0]), 1), [data?.summary.monthlyTrend])
   const hasAuroraAccounts = (data?.auroraAccounts.length ?? 0) > 0
   const schemaReady = data?.schemaReady ?? true
+  const inps = data?.transactions.find((tx) => tx.type === 'income' && tx.description?.trim().toUpperCase() === 'INPS' && data?.auroraAccounts.some((account) => account.id === tx.account_id && account.is_active))
+  const inpsRule = data?.inpsRules?.find((rule) => rule.account_id === inps?.account_id)
+  const inpsActive = Boolean(inpsRule?.is_active && inpsRule.auto_create)
 
   if (loading && !data) {
     return <PageLoadingState label="Caricamento area Aurora…" rows={4} />
@@ -252,6 +260,27 @@ export function AuroraSavingsPageClient() {
           <Button type="submit" disabled={!schemaReady || saving} className="mt-4 gap-2"><Plus className="h-4 w-4" />Nuovo conto Aurora</Button>
         </form>
       </section>
+
+      {inps && (
+        <section className="rounded-2xl border border-[#e5e7f0] bg-white p-5 shadow-sm">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-base font-semibold text-slate-950">Entrata INPS ricorrente</h2>
+            <span className={inpsActive ? 'text-sm font-semibold text-emerald-700' : 'text-sm text-slate-500'}>{inpsActive ? 'Attiva' : 'Non attiva'}</span>
+          </div>
+          <p className="mt-1 text-sm text-slate-500">Registrazione automatica il giorno 1 di ogni mese sul conto {data?.auroraAccounts.find((account) => account.id === inps.account_id)?.name}. Un movimento INPS già presente nel mese viene riconosciuto.</p>
+          {inpsActive && inpsRule && <p className="mt-2 text-sm text-slate-600">Prossima registrazione: {formatDate(inpsRule.next_due_date)}</p>}
+          <form onSubmit={(event) => {
+            event.preventDefault()
+            void submit({ action: 'configureInpsRecurring', transactionId: inps.id, amount: Number(inpsAmount.replace(',', '.')), enabled: true })
+          }} className="mt-4 flex flex-wrap items-end gap-3">
+            <div className="min-w-0 flex-1">
+              <Field label="Importo mensile (€)"><input required type="number" min="0.01" step="0.01" value={inpsAmount} onChange={(event) => setInpsAmount(event.target.value)} className="mt-1 h-11 w-full rounded-xl border border-[#e5e7f0] px-3" /></Field>
+            </div>
+            <Button type="submit" disabled={!schemaReady || saving}>{inpsActive ? 'Salva importo' : 'Attiva entrata automatica'}</Button>
+            {inpsActive && <Button type="button" variant="outline" disabled={saving} onClick={() => void submit({ action: 'configureInpsRecurring', transactionId: inps.id, amount: Number(inpsRule?.amount), enabled: false })}>Metti in pausa</Button>}
+          </form>
+        </section>
+      )}
 
       <section className="grid gap-4 xl:grid-cols-2">
         <form onSubmit={(event) => { event.preventDefault(); void submit({ action: 'createTransaction', type: movement.type, accountId: movement.accountId, amount: Number(movement.amount.replace(',', '.')), date: movement.date, description: movement.description, notes: movement.notes || null }) }} className="rounded-2xl border border-[#e5e7f0] bg-white p-5 shadow-sm">

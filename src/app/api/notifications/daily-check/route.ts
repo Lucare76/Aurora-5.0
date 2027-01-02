@@ -129,15 +129,73 @@ export async function GET(request: NextRequest) {
     timelineResults.errors.push(`Timeline: ${error instanceof Error ? error.message : String(error)}`)
   }
 
-  if (!resend) {
-    return NextResponse.json({ success: timelineResults.errors.length === 0, timeline: timelineResults, emailConfigured: false },
-      { status: timelineResults.errors.length ? 207 : 200 })
-  }
-
   const today = new Date()
   today.setHours(0, 0, 0, 0)
-  const todayStr = today.toISOString().split('T')[0]
+  const todayStr = timelineToday
   const results = { birthdays: 0, auto_created: 0, recurring: 0, timeline: timelineResults, errors: timelineResults.errors }
+
+  // ---- AUTO-CREATE TRANSAZIONI RICORRENTI ----
+  try {
+    const { data: autoRules, error } = await supabase
+      .from('recurring_rules')
+      .select('*')
+      .eq('is_active', true)
+      .eq('auto_create', true)
+      .lte('next_due_date', todayStr)
+
+    if (error) throw error
+
+    for (const r of autoRules ?? []) {
+      const nextDue = advanceDate(r.next_due_date, r.frequency)
+      const { data: created, error: rpcError } = await supabase.rpc('process_due_recurring_rule', {
+        p_rule_id: r.id,
+        p_expected_due: r.next_due_date,
+        p_next_due: nextDue,
+        p_today: todayStr,
+      })
+
+      if (rpcError) {
+        results.errors.push(`AutoCreate ${r.id}: ${rpcError.message}`)
+        continue
+      }
+
+      if (!created) continue
+
+      const { data: userData } = resend ? await supabase.auth.admin.getUserById(r.user_id) : { data: null }
+      const userEmail = userData?.user?.email
+      if (resend && userEmail) {
+        const typeLabel = r.type === 'expense' ? 'uscita' : 'entrata'
+        await resend.emails.send({
+          from: 'Aurora <onboarding@resend.dev>',
+          to: userEmail,
+          subject: `✅ ${escapeHtml(r.description)} registrato automaticamente`,
+          html: `
+            <div style="font-family:sans-serif;max-width:480px;margin:0 auto;padding:32px 24px;color:#0f172a">
+              <div style="display:flex;align-items:center;gap:12px;margin-bottom:24px">
+                <div style="background:#6366f1;border-radius:12px;width:40px;height:40px;display:flex;align-items:center;justify-content:center;font-size:20px">✨</div>
+                <span style="font-size:20px;font-weight:700">Aurora</span>
+              </div>
+              <h2 style="margin:0 0 8px;font-size:22px">Transazione registrata</h2>
+              <p style="margin:0 0 20px;color:#475569">
+                Aurora ha registrato automaticamente un'<strong>${typeLabel}</strong> di
+                <strong>${formatAmount(Number(r.amount))}</strong> per
+                <strong>${escapeHtml(r.description)}</strong>.
+              </p>
+              <p style="color:#94a3b8;font-size:13px;margin:0">Prossima scadenza: ${formatDate(nextDue)}</p>
+            </div>`,
+        })
+      }
+
+      results.auto_created++
+    }
+  } catch (err) {
+    results.errors.push(`AutoCreate: ${err instanceof Error ? err.message : String(err)}`)
+  }
+
+  if (!resend) {
+    return NextResponse.json({ success: results.errors.length === 0, ...results, emailConfigured: false },
+      { status: results.errors.length ? 207 : 200 })
+  }
 
   // ---- SCADENZE PRIVATE: one email per deadline, due date and lead time ----
   let deadlineEmails = 0
@@ -188,77 +246,6 @@ export async function GET(request: NextRequest) {
     }
   } catch (err) {
     results.errors.push(`Deadlines: ${err instanceof Error ? err.message : String(err)}`)
-  }
-
-  // ---- AUTO-CREATE TRANSAZIONI RICORRENTI ----
-  try {
-    const { data: autoRules, error } = await supabase
-      .from('recurring_rules')
-      .select('*')
-      .eq('is_active', true)
-      .eq('auto_create', true)
-      .lte('next_due_date', todayStr)
-
-    if (error) throw error
-
-    for (const r of autoRules ?? []) {
-      const { error: rpcError } = await supabase.rpc('create_recurring_transaction', {
-        p_user_id:      r.user_id,
-        p_account_id:   r.account_id,
-        p_category_id:  r.category_id ?? null,
-        p_type:         r.type,
-        p_amount:       r.amount,
-        p_description:  r.description,
-        p_date:         r.next_due_date,
-        p_recurring_id: r.id,
-      })
-
-      if (rpcError) {
-        results.errors.push(`AutoCreate ${r.id}: ${rpcError.message}`)
-        continue
-      }
-
-      const nextDue = advanceDate(r.next_due_date, r.frequency)
-      const isExpired = r.end_date && nextDue > r.end_date
-
-      await supabase
-        .from('recurring_rules')
-        .update({
-          next_due_date: nextDue,
-          last_run_date: todayStr,
-          is_active: !isExpired,
-        })
-        .eq('id', r.id)
-
-      const { data: userData } = await supabase.auth.admin.getUserById(r.user_id)
-      const userEmail = userData?.user?.email
-      if (userEmail) {
-        const typeLabel = r.type === 'expense' ? 'uscita' : 'entrata'
-        await resend.emails.send({
-          from: 'Aurora <onboarding@resend.dev>',
-          to: userEmail,
-          subject: `✅ ${escapeHtml(r.description)} registrato automaticamente`,
-          html: `
-            <div style="font-family:sans-serif;max-width:480px;margin:0 auto;padding:32px 24px;color:#0f172a">
-              <div style="display:flex;align-items:center;gap:12px;margin-bottom:24px">
-                <div style="background:#6366f1;border-radius:12px;width:40px;height:40px;display:flex;align-items:center;justify-content:center;font-size:20px">✨</div>
-                <span style="font-size:20px;font-weight:700">Aurora</span>
-              </div>
-              <h2 style="margin:0 0 8px;font-size:22px">Transazione registrata</h2>
-              <p style="margin:0 0 20px;color:#475569">
-                Aurora ha registrato automaticamente un'<strong>${typeLabel}</strong> di
-                <strong>${formatAmount(Number(r.amount))}</strong> per
-                <strong>${escapeHtml(r.description)}</strong>.
-              </p>
-              <p style="color:#94a3b8;font-size:13px;margin:0">Prossima scadenza: ${formatDate(nextDue)}</p>
-            </div>`,
-        })
-      }
-
-      results.auto_created++
-    }
-  } catch (err) {
-    results.errors.push(`AutoCreate: ${err instanceof Error ? err.message : String(err)}`)
   }
 
   // ---- COMPLEANNI ----
